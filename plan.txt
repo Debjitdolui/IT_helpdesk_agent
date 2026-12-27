@@ -1,0 +1,159 @@
+AWS Bedrock AgentCore Deployment Plan - IT Helpdesk Agent
+========================================================
+
+1. Code Changes Needed Before Deploying
+---------------------------------------
+
+A. Swap the LLM in llm.py (recommended)
+Currently llm.py requires GOOGLE_API_KEY and uses ChatGoogleGenerativeAI.
+For AWS Bedrock, switch to ChatBedrockConverse so the runtime authenticates
+automatically via its IAM role (no API key needed):
+
+    import os
+    from dotenv import load_dotenv
+    from langchain_aws import ChatBedrockConverse
+
+    load_dotenv()
+
+    def get_llm() -> ChatBedrockConverse:
+        model_id = os.getenv(
+            "BEDROCK_MODEL_ID",
+            "us.anthropic.claude-sonnet-4-20250514-v1:0",  # adjust to a model enabled in your region
+        )
+        region = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
+        return ChatBedrockConverse(model=model_id, region_name=region, temperature=0)
+
+(If you want to keep Gemini temporarily on AgentCore instead of Bedrock, pass
+GOOGLE_API_KEY as a runtime environment variable / secret rather than uploading .env.)
+
+
+B. Add multi-turn memory in graph.py
+Right now graph.py calls builder.compile() with no checkpointer, and main.py holds
+messages = [] in a while loop. In AgentCore, each request calls your entrypoint
+once, so without a checkpointer every message starts fresh.
+
+For a quick V1 (persists within an active session's microVM):
+
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    checkpointer = InMemorySaver()
+    return builder.compile(checkpointer=checkpointer)
+
+(For persistence across session restarts/scaling, switch later to AgentCore Memory
+or a DynamoDB-backed checkpointer.)
+
+
+C. Add an AgentCore entrypoint (agent.py)
+main.py uses an interactive input() loop, so keep it for local CLI testing and
+create a new agent.py (as noted in README.md):
+
+    from bedrock_agentcore.runtime import BedrockAgentCoreApp
+    from langchain_core.messages import HumanMessage
+
+    from graph import workflow
+
+    app = BedrockAgentCoreApp()
+
+
+    def _extract_text(content) -> str:
+        """Normalize string or content-block list responses across models."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(
+                block.get("text", "") if isinstance(block, dict) else str(block)
+                for block in content
+            )
+        return str(content)
+
+
+    @app.entrypoint
+    def invoke(payload: dict, context=None) -> dict:
+        user_input = (payload.get("prompt") or "").strip()
+        if not user_input:
+            return {"response": "Please provide a prompt."}
+
+        session_id = getattr(context, "session_id", None) or payload.get("session_id", "default-session")
+        config = {"configurable": {"thread_id": session_id}}
+
+        result = workflow.invoke({"messages": [HumanMessage(content=user_input)]}, config=config)
+        final_text = _extract_text(result["messages"][-1].content)
+
+        return {"response": final_text, "session_id": session_id}
+
+
+    if __name__ == "__main__":
+        app.run()
+
+Note: main.py currently indexes messages[-1].content[0]['text']. That works for
+Gemini's block-list format, but ChatBedrockConverse can return a plain string.
+_extract_text() above avoids a runtime crash.
+
+
+D. Update requirements.txt
+Add bedrock-agentcore, langchain-aws, and boto3 (and drop langchain-google-genai
+if you remove Gemini):
+
+    langgraph
+    langchain-core
+    langchain-aws
+    boto3
+    bedrock-agentcore
+    python-dotenv
+
+Note on data.py: TICKETS is an in-memory dictionary, so newly created tickets will
+only live inside that microVM session and reset on recycle. Fine for a demo; move
+to DynamoDB when you want real persistence.
+
+
+2. AWS & Local Prerequisites
+----------------------------
+1. AWS account & credentials configured locally (aws configure) with your target
+   region set (e.g., us-east-1).
+2. Amazon Bedrock model access enabled for whichever model ID you pick in that region.
+3. Node.js 20+ and Python 3.10+.
+4. IAM permissions on the AgentCore runtime execution role to call Bedrock
+   (e.g., bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream).
+5. Make sure venv/ and .env are NOT packaged/uploaded during deployment.
+
+
+3. Install CLI, Deploy, and Test
+--------------------------------
+Watch out for outdated tutorials: the old Python bedrock-agentcore-starter-toolkit
+package is deprecated. Use the current Node.js AgentCore CLI (@aws/agentcore).
+
+1. Install the CLI:
+       npm install -g @aws/agentcore
+       agentcore --version
+
+2. Install updated Python dependencies in your venv:
+       .\venv\Scripts\pip.exe install -r requirements.txt
+
+3. Test agent.py locally (starts the local HTTP server):
+       .\venv\Scripts\python.exe agent.py
+
+4. Configure and deploy (check `agentcore --help` for exact flags in your installed version):
+       agentcore configure
+       agentcore deploy
+
+   This packages your code and dependencies, provisions the runtime and IAM role,
+   and prints your Runtime ARN.
+
+5. Invoke the deployed agent via the CLI or boto3:
+       import boto3, json, uuid
+
+       client = boto3.client("bedrock-agentcore", region_name="us-east-1")
+       resp = client.invoke_agent_runtime(
+           agentRuntimeArn="arn:aws:bedrock-agentcore:us-east-1:ACCOUNT_ID:runtime/RUNTIME_ID",
+           runtimeSessionId=str(uuid.uuid4()),  # >= 33 chars, reuse to continue conversation
+           contentType="application/json",
+           accept="application/json",
+           payload=json.dumps({"prompt": "My VPN is not working"}).encode("utf-8"),
+       )
+       print(json.loads(resp["response"].read().decode("utf-8")))
+
+
+Next Decisions
+--------------
+- Decide whether to switch llm.py to Amazon Bedrock (and which model/region) or
+  keep Gemini temporarily for the initial AgentCore deploy.
